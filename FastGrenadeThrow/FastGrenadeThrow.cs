@@ -2,23 +2,30 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using BepInEx;
-using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using BepInEx.Unity.IL2CPP.Configuration;
 using Comfort.Common;
 using HarmonyLib;
 using EFT;
 using EFT.InventoryLogic;
 using EFT.UI.DragAndDrop;
+using SPTushonka.Reflection.Il2Cpp;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
 namespace FastGrenadeThrow
 {
-    [BepInPlugin("com.vultify.fastgrenadethrow", "Fast Grenade Throw", "2.0.0")]
-    public class FastGrenadeThrowPlugin : BaseUnityPlugin
+    [BepInPlugin("com.vultify.fastgrenadethrow", "Fast Grenade Throw", "3.0.0")]
+    [BepInDependency("com.sptushonka.core")]
+    // loaded first when present, so the check in Load can see it
+    [BepInDependency(UIA_GUID, BepInDependency.DependencyFlags.SoftDependency)]
+    public class FastGrenadeThrowPlugin : BasePlugin
     {
-        internal static ManualLogSource Log;
+        internal static new ManualLogSource Log;
         public static ConfigEntry<bool> Enabled;
         public static ConfigEntry<bool> DebugLogging;
         public static ConfigEntry<KeyboardShortcut> QuickThrowOverhand;
@@ -28,9 +35,9 @@ namespace FastGrenadeThrow
 
         private const string UIA_GUID = "com.cj.useFromAnywhere";
 
-        private void Awake()
+        public override void Load()
         {
-            Log = Logger;
+            Log = base.Log;
 
             Enabled = Config.Bind(
                 "Settings",
@@ -56,30 +63,25 @@ namespace FastGrenadeThrow
                 new KeyboardShortcut(KeyCode.H),
                 "Press to instantly underhand throw your selected grenade");
 
-            var harmony = new Harmony("com.vultify.fastgrenadethrow");
-            harmony.PatchAll(Assembly.GetExecutingAssembly());
+            new ForceLowThrowPatch().Enable();
+            new FlashbangThrowPositionPatch().Enable();
 
-            bool uiaInstalled = Chainloader.PluginInfos.ContainsKey(UIA_GUID);
-            if (uiaInstalled)
+            if (IL2CPPChainloader.Instance.Plugins.ContainsKey(UIA_GUID))
             {
                 Log.LogInfo("Use Items Anywhere detected — hooking into their grenade slot system.");
             }
             else
             {
                 Log.LogInfo("Use Items Anywhere not detected — applying backpack grenade support.");
-                harmony.Patch(
-                    AccessTools.Method(typeof(InventoryExtension), "GetThrowablePriorityGrenadesList"),
-                    prefix: new HarmonyMethod(typeof(BackpackGrenadePatch).GetMethod(nameof(BackpackGrenadePatch.Prefix))));
+                new BackpackGrenadePatch().Enable();
 
                 // paired with the patch above: the quick-slot only tracks rig and pockets, so the
                 // slots we added need the icon resynced by hand
-                harmony.Patch(
-                    AccessTools.Method(typeof(FastAccessGrenadeItemView), nameof(FastAccessGrenadeItemView.OnItemRemoved)),
-                    postfix: new HarmonyMethod(typeof(GrenadeQuickSlotRefreshPatch).GetMethod(nameof(GrenadeQuickSlotRefreshPatch.AfterRemoved))));
-                harmony.Patch(
-                    AccessTools.Method(typeof(FastAccessGrenadeItemView), nameof(FastAccessGrenadeItemView.OnItemAdded)),
-                    postfix: new HarmonyMethod(typeof(GrenadeQuickSlotRefreshPatch).GetMethod(nameof(GrenadeQuickSlotRefreshPatch.AfterAdded))));
+                new GrenadeRemovedRefreshPatch().Enable();
+                new GrenadeAddedRefreshPatch().Enable();
             }
+
+            AddComponent<QuickThrowInput>();
 
             Log.LogInfo("Fast Grenade Throw loaded.");
         }
@@ -90,7 +92,7 @@ namespace FastGrenadeThrow
                 Log.LogInfo($"[FGT Debug] {message}");
         }
 
-        private void Update()
+        internal static void CheckInput()
         {
             if (!Enabled.Value) return;
 
@@ -165,6 +167,9 @@ namespace FastGrenadeThrow
             });
         }
 
+        // Claymores looks this up by name on the plugin class and patches it to skip its own mines:
+        // keep the name, the signature and the class
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private static ThrowWeap FindGrenade(Player player)
         {
             var list = InventoryExtension.GetThrowablePriorityGrenadesList(player.InventoryController);
@@ -174,29 +179,45 @@ namespace FastGrenadeThrow
         }
     }
 
-    // only when Use Items Anywhere isn't installed, adds backpack to the grenade search
-    public static class BackpackGrenadePatch
+    // BasePlugin isn't a MonoBehaviour, so the per-frame key check lives on its own component
+    public class QuickThrowInput : MonoBehaviour
     {
-        public static bool Prefix(InventoryController inventoryController, ref List<ThrowWeap> __result)
+        public QuickThrowInput(IntPtr pointer) : base(pointer)
         {
-            var containers = new List<CompoundItem>();
+        }
+
+        private void Update() => FastGrenadeThrowPlugin.CheckInput();
+    }
+
+    // only when Use Items Anywhere isn't installed, adds backpack to the grenade search
+    internal sealed class BackpackGrenadePatch : ModulePatch
+    {
+        private static readonly EquipmentSlot[] SearchedSlots =
+        {
+            EquipmentSlot.TacticalVest,
+            EquipmentSlot.Pockets,
+            EquipmentSlot.ArmBand,
+            EquipmentSlot.Backpack
+        };
+
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(InventoryExtension), nameof(InventoryExtension.GetThrowablePriorityGrenadesList));
+
+        [PatchPrefix]
+        private static bool Prefix(
+            InventoryController inventoryController,
+            ref Il2CppSystem.Collections.Generic.List<ThrowWeap> __result)
+        {
             var equipment = inventoryController.Inventory.Equipment;
 
-            if (equipment.GetSlot(EquipmentSlot.TacticalVest).ContainedItem is CompoundItem rig)
-                containers.Add(rig);
-            if (equipment.GetSlot(EquipmentSlot.Pockets).ContainedItem is CompoundItem pockets)
-                containers.Add(pockets);
-            if (equipment.GetSlot(EquipmentSlot.ArmBand).ContainedItem is CompoundItem armband)
-                containers.Add(armband);
-            if (equipment.GetSlot(EquipmentSlot.Backpack).ContainedItem is CompoundItem backpack)
-                containers.Add(backpack);
-
-            __result = containers
-                .SelectMany(c => c.GetAllItems())
+            __result = SearchedSlots
+                .Select(slot => equipment.GetSlot(slot).ContainedItem)
+                .OfType<CompoundItem>()
+                .SelectMany(container => container.GetAllItems().ToManagedList())
                 .OfType<ThrowWeap>()
-                .Where(inventoryController.Examined)
-                .OrderBy(g => g.ThrowType)
-                .ToList();
+                .Where(grenade => inventoryController.Examined(grenade))
+                .OrderBy(grenade => grenade.ThrowType)
+                .ToIl2CppList();
 
             return false;
         }
@@ -208,42 +229,34 @@ namespace FastGrenadeThrow
     // leaving it showing one that's already been thrown until the next throw puts something in hand.
     // Re-seed from the same priority list the throw itself picks from so the icon always names the
     // grenade that would actually come out next.
-    public static class GrenadeQuickSlotRefreshPatch
+    internal static class GrenadeQuickSlot
     {
-        private static readonly FieldInfo SortedListField =
-            AccessTools.Field(typeof(FastAccessGrenadeItemView), "_sortedGrenadeList");
-
-        private static readonly FieldInfo ControllerField =
-            AccessTools.Field(typeof(QuickSlotView), "InventoryController");
-
-        public static void AfterRemoved(FastAccessGrenadeItemView __instance, RemoveItemEventArgs obj) =>
-            Resync(__instance, obj);
-
-        public static void AfterAdded(FastAccessGrenadeItemView __instance, AddItemEventArgs obj) =>
-            Resync(__instance, obj);
-
-        private static void Resync(FastAccessGrenadeItemView view, ItemEventArgs args)
+        internal static void Resync(FastAccessGrenadeItemView view, ItemEventArgs args)
         {
             try
             {
                 if (!FastGrenadeThrowPlugin.Enabled.Value) return;
                 if (args == null || args.Status != CommandStatus.Succeed) return;
-                if (!(args.Item is ThrowWeap)) return;
+                if (args.Item is not ThrowWeap) return;
 
-                if (!(ControllerField?.GetValue(view) is InventoryController controller)) return;
-                if (controller.ID != args.OwnerId) return;
-                if (!(SortedListField?.GetValue(view) is List<ThrowWeap> cached)) return;
+                var controller = view.InventoryController;
+                if (controller == null || controller.ID != args.OwnerId) return;
+
+                var cached = view._sortedGrenadeList;
+                if (cached == null) return;
 
                 var fresh = InventoryExtension.GetThrowablePriorityGrenadesList(controller);
                 if (fresh == null) return;
 
                 cached.Clear();
-                cached.AddRange(fresh);
+                foreach (var grenade in fresh)
+                    cached.Add(grenade);
 
                 // only touch the icon when the answer actually changed, so ordinary rig throws
-                // (which vanilla already handles) don't get rebuilt twice
+                // (which vanilla already handles) don't get rebuilt twice. == compares the game
+                // objects; ReferenceEquals would only compare their wrappers
                 var next = fresh.FirstOrDefault();
-                if (ReferenceEquals(view.TopPriorityGrenade, next)) return;
+                if (view.TopPriorityGrenade == next) return;
 
                 view.SetNewTopPriorityGrenade();
                 FastGrenadeThrowPlugin.DebugLog(
@@ -256,46 +269,61 @@ namespace FastGrenadeThrow
         }
     }
 
-    [HarmonyPatch(typeof(Player.BaseGrenadeHandsController), "Throw")]
-    public static class ForceLowThrowPatch
+    internal sealed class GrenadeRemovedRefreshPatch : ModulePatch
     {
-        [HarmonyPrefix]
-        public static void Prefix(
-            Player.BaseGrenadeHandsController __instance,
-            ref bool low)
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(FastAccessGrenadeItemView), nameof(FastAccessGrenadeItemView.OnItemRemoved));
+
+        [PatchPostfix]
+        private static void Postfix(FastAccessGrenadeItemView __instance, RemoveItemEventArgs obj) =>
+            GrenadeQuickSlot.Resync(__instance, obj);
+    }
+
+    internal sealed class GrenadeAddedRefreshPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(FastAccessGrenadeItemView), nameof(FastAccessGrenadeItemView.OnItemAdded));
+
+        [PatchPostfix]
+        private static void Postfix(FastAccessGrenadeItemView __instance, AddItemEventArgs obj) =>
+            GrenadeQuickSlot.Resync(__instance, obj);
+    }
+
+    internal sealed class ForceLowThrowPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(Player.BaseGrenadeHandsController), nameof(Player.BaseGrenadeHandsController.Throw));
+
+        [PatchPrefix]
+        private static void Prefix(Player.BaseGrenadeHandsController __instance, ref bool low)
         {
             if (!FastGrenadeThrowPlugin.Enabled.Value) return;
             if (!FastGrenadeThrowPlugin.ForceLowThrow) return;
+            if (__instance is not Player.QuickGrenadeThrowHandsController) return;
 
-            var playerField = AccessTools.Field(typeof(Player.BaseGrenadeHandsController), "_player");
-            if (playerField?.GetValue(__instance) is not Player player) return;
-
-            if (__instance is Player.QuickGrenadeThrowHandsController && player.IsYourPlayer)
+            var player = __instance._player;
+            if (player != null && player.IsYourPlayer)
                 low = true;
         }
     }
 
-    [HarmonyPatch(typeof(Player.BaseGrenadeHandsController), "FindThrowPosition")]
-    public static class FlashbangThrowPositionPatch
+    internal sealed class FlashbangThrowPositionPatch : ModulePatch
     {
         private const string M7290_ID = "619256e5f8af2c1a4e1f5d92";
 
-        [HarmonyPostfix]
-        public static void Postfix(
-            Player.BaseGrenadeHandsController __instance,
-            ref Vector3 __result)
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(Player.BaseGrenadeHandsController), nameof(Player.BaseGrenadeHandsController.FindThrowPosition));
+
+        [PatchPostfix]
+        private static void Postfix(Player.BaseGrenadeHandsController __instance, ref Vector3 __result)
         {
             if (!FastGrenadeThrowPlugin.Enabled.Value) return;
             if (__instance is not Player.QuickGrenadeThrowHandsController) return;
 
-            var playerField = AccessTools.Field(typeof(Player.BaseGrenadeHandsController), "_player");
-            if (playerField?.GetValue(__instance) is not Player player) return;
-            if (!player.IsYourPlayer) return;
+            var player = __instance._player;
+            if (player == null || !player.IsYourPlayer) return;
 
-            var item = __instance.Item;
-            if (item == null) return;
-
-            if (item.StringTemplateId == M7290_ID)
+            if (__instance.Item?.StringTemplateId == M7290_ID)
             {
                 __result += player.Transform.up * 1.2f;
                 __result += player.Transform.forward * 0.2f;
