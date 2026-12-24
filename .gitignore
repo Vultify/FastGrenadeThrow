@@ -2,3 +2,6 @@ build.bat
 *_decompiled.cs
 *.png
 *.jpg
+
+# Zip packed by the build
+/FastGrenadeThrow.zip

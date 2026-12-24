@@ -4,6 +4,10 @@ All notable changes to Fast Grenade Throw are documented here. Format follows [K
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-24
+### Changed
+- Ported to SPT 5.0 (IL2CPP, BepInEx 6, .NET 10). This version does not load on SPT 4.x
+
 ## [2.0.0] - 2026-08-01
 ### Changed
 - Now targets SPT 4.1.0 — requires SPT 4.1.x and will not load on 4.0.x
